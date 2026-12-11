@@ -11,13 +11,14 @@ from google import genai
 FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.xml"
 
 RSS_FEEDS = [
-    "https://investinglive.com/feed/",
     "https://www.fxempire.com/api/v1/en/articles/rss/news",
-    "https://news.google.com/rss/search?q=EURUSD+OR+GBPUSD+OR+AUDUSD+OR+FOMC+OR+CPI+when:1d&hl=en-US&gl=US&ceid=US:en",
+    "https://www.dailyforex.com/rss/forexnews.xml",
+    "https://www.myfxbook.com/rss/latest-forex-news",
+    "https://feeds.finance.yahoo.com/rss/2.0/headline?s=EURUSD=X,GBPUSD=X,AUDUSD=X&region=US&lang=en-US",
 ]
 
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
-FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
+DEFAULT_MODEL = "gemini-3.8-flash"
+FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
 
 MACRO_KEYWORDS = ("fomc", "cpi", "inflation", "nfp", "non-farm", "rate", "powell", "ecb", "boe", "rba")
 
@@ -29,9 +30,7 @@ def validate_secrets() -> None:
 
 
 def detect_session_mode() -> str | None:
-    """Returns 'LONDON_OPEN', 'NY_CLOSE', or None if outside both DST windows."""
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        # Manual runs default to NY_CLOSE after 9 PM IST, otherwise LONDON_OPEN
         ist_hour = datetime.now(ZoneInfo("Asia/Kolkata")).hour
         return "NY_CLOSE" if (ist_hour >= 21 or ist_hour < 6) else "LONDON_OPEN"
 
@@ -103,12 +102,16 @@ def get_forexfactory_events(mode: str) -> str:
 def get_live_headlines(limit: int = 12) -> str:
     items = []
     seen = set()
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; ForexBriefBot/1.0; +https://github.com)",
+        "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+    }
     for url in RSS_FEEDS:
         try:
-            r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+            r = requests.get(url, timeout=10, headers=headers)
             r.raise_for_status()
             root = ET.fromstring(r.content)
-            for item in root.findall(".//item")[:6]:
+            for item in root.findall(".//item")[:5]:
                 title = re.sub(r"\s+", " ", (item.findtext("title") or "")).strip()
                 if title and title.lower() not in seen:
                     seen.add(title.lower())
@@ -116,7 +119,7 @@ def get_live_headlines(limit: int = 12) -> str:
                 if len(items) >= limit:
                     break
         except Exception as exc:
-            print(f"RSS warning ({url}): {exc}")
+            print(f"RSS info ({url}): {exc}")
         if len(items) >= limit:
             break
     return "\n".join(items) or "No live RSS headlines available."
@@ -131,7 +134,6 @@ def get_pair_metrics(ticker: str, decimals: int) -> str:
             df.columns = df.columns.get_level_values(0)
 
         df_utc = df.tz_convert("UTC") if df.index.tz is not None else df.tz_localize("UTC")
-        # Use NY trading day boundary (22:00 UTC rollover) so NY close sees full session
         ny_now = datetime.now(ZoneInfo("America/New_York"))
         df_ny = df_utc.tz_convert("America/New_York")
         today_ny = ny_now.date()
@@ -141,7 +143,11 @@ def get_pair_metrics(ticker: str, decimals: int) -> str:
         yday_bars = df_ny[df_ny.index.date == yday_ny]
 
         today_utc = datetime.now(ZoneInfo("UTC")).date()
-        asia_bars = df_utc[(df_utc.index.date == today_utc) & (df_utc.index.time >= time(0, 0)) & (df_utc.index.time < time(8, 0))]
+        asia_bars = df_utc[
+            (df_utc.index.date == today_utc)
+            & (df_utc.index.time >= time(0, 0))
+            & (df_utc.index.time < time(8, 0))
+        ]
 
         fmt = f"{{:.{decimals}f}}"
         last_px = float(df_ny["Close"].iloc[-1])
@@ -184,13 +190,48 @@ def get_pair_metrics(ticker: str, decimals: int) -> str:
         return f"Metrics warning: {exc}"
 
 
-def sanitize_telegram_html(text: str) -> str:
+def sanitize_telegram_html(text: str, max_len: int = 3900) -> str:
+    # Convert markdown bold/backticks to Telegram HTML safely
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+    text = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", text)
     text = re.sub(r"^#{1,6}\s*", "", text, flags=re.MULTILINE)
+
+    # Escape all angle brackets, then restore only valid Telegram HTML tags
     text = text.replace("<", "&lt;").replace(">", "&gt;")
-    for tag in ("b", "i", "code", "blockquote"):
-        text = text.replace(f"&lt;{tag}&gt;", f"<{tag}>").replace(f"&lt;/{tag}&gt;", f"</{tag}>")
-    return text.strip()
+    allowed = ("b", "i", "code", "blockquote")
+    for tag in allowed:
+        text = re.sub(rf"&lt;{tag}&gt;", f"<{tag}>", text, flags=re.IGNORECASE)
+        text = re.sub(rf"&lt;/{tag}&gt;", f"</{tag}>", text, flags=re.IGNORECASE)
+
+    # Truncate cleanly on a line boundary before balancing tags
+    if len(text) > max_len:
+        text = text[:max_len].rsplit("\n", 1)[0]
+
+    # Balance every allowed tag so Telegram never throws "Can't find end tag"
+    stack = []
+    out = []
+    for token in re.split(r"(</?(?:b|i|code|blockquote)>)", text):
+        if not token:
+            continue
+        low = token.lower()
+        if low in ("<b>", "<i>", "<code>", "<blockquote>"):
+            tag = low[1:-1]
+            # Avoid nesting identical tags (e.g. <code> inside <code>)
+            if tag not in stack:
+                stack.append(tag)
+                out.append(f"<{tag}>")
+        elif low in ("</b>", "</i>", "</code>", "</blockquote>"):
+            tag = low[2:-1]
+            if stack and stack[-1] == tag:
+                stack.pop()
+                out.append(f"</{tag}>")
+        else:
+            out.append(token)
+
+    while stack:
+        out.append(f"</{stack.pop()}>")
+
+    return "".join(out).strip()
 
 
 def build_forex_brief(mode: str, calendar_text: str, headlines: str, eur_m: str, gbp_m: str, aud_m: str) -> str:
@@ -214,7 +255,7 @@ def build_forex_brief(mode: str, calendar_text: str, headlines: str, eur_m: str,
 
     prompt = f"""You are a straight-talking intraday FX assistant ({ist_now}).
 {focus_note}
-Keep wording simple, clear, and readable (no Wall Street jargon).
+Keep wording simple, clear, and readable (no Wall Street jargon). Keep the total response under 2,600 characters.
 
 INPUT DATA:
 [FOREXFACTORY & FOMC/CPI]
@@ -229,7 +270,7 @@ INPUT DATA:
 - AUDUSD: {aud_m}
 
 STRICT FORMAT RULES:
-- Use <b>, <code>, and <blockquote> Telegram HTML tags only.
+- Use ONLY <b>, <code>, and <blockquote> HTML tags. Never use backticks (`) or markdown (**).
 - Put ------ on its own line with a blank line above and below between EVERY section.
 - Separate news strictly by pair: EURUSD, GBPUSD, AUDUSD (explicitly call out FOMC/CPI/RED if present or "None").
 - Include Yesterday vs Today volume tilt, Buyers vs Sellers strength, and Big Money / institutional levels.
@@ -295,13 +336,21 @@ def send_telegram(html_message: str) -> None:
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {
         "chat_id": chat_id,
-        "text": html_message[:4090],
+        "text": html_message,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
     r = requests.post(url, json=payload, timeout=15)
     if not r.ok:
-        raise RuntimeError(f"Telegram API error {r.status_code}: {r.text}")
+        print(f"HTML parse warning ({r.status_code}): {r.text}. Retrying as plain text...")
+        plain = re.sub(r"</?(?:b|i|code|blockquote)>", "", html_message)
+        r2 = requests.post(
+            url,
+            json={"chat_id": chat_id, "text": plain[:4090], "disable_web_page_preview": True},
+            timeout=15,
+        )
+        if not r2.ok:
+            raise RuntimeError(f"Telegram API error {r2.status_code}: {r2.text}")
 
 
 if __name__ == "__main__":
