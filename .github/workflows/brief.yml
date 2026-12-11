@@ -1,22 +1,26 @@
-name: London Open Forex Brief
+name: London Open & NY Close Forex Brief
 
 on:
   schedule:
-    - cron: "0 7 * * 1-5"    # 12:30 PM IST (London Open during BST)
-    - cron: "0 8 * * 1-5"    # 1:30 PM IST (London Open during GMT)
+    # London Open (Mon-Fri 08:00 London -> 12:30 PM or 1:30 PM IST)
+    - cron: "0 7 * * 1-5"
+    - cron: "0 8 * * 1-5"
+    # NY Close (Mon-Fri 17:00 New York -> Tue-Sat 2:30 AM or 3:30 AM IST)
+    - cron: "0 21 * * 2-6"
+    - cron: "0 22 * * 2-6"
   workflow_dispatch:
 
 jobs:
   send-brief:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install requests google-genai
+      - run: pip install --upgrade pip && pip install requests google-genai yfinance
       - env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python brief.py
+        run: python -u brief.py
