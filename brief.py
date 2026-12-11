@@ -75,7 +75,7 @@ OUTPUT SECTIONS:
 5. INTRADAY EXECUTION RULE: Remind to cap risk at 0.5% per trade and stand aside 15 mins around red-folder releases."""
 
     resp = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=prompt,
     )
     return resp.text.strip()
