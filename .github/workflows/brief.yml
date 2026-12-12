@@ -1,4 +1,4 @@
-name: London Open & NY Close Forex Brief
+name: London Open, NY Close & Weekend Forex Brief
 
 on:
   schedule:
@@ -8,6 +8,8 @@ on:
     # NY Close (Mon-Fri 17:00 New York -> Tue-Sat 2:30 AM or 3:30 AM IST)
     - cron: "0 21 * * 2-6"
     - cron: "0 22 * * 2-6"
+    # Weekend News & Week-Ahead EOD Update (Sat & Sun 8:00 PM IST -> 14:30 UTC)
+    - cron: "30 14 * * 0,6"
   workflow_dispatch:
 
 jobs:
